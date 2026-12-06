@@ -122,16 +122,23 @@ def choose_pit_compound(
     return best
 
 
-def recommend_pit_action(observation, *, track_length_m: float = 400.0) -> tuple[bool, str | None]:
+def recommend_pit_action(
+    observation,
+    *,
+    track_length_m: float = 400.0,
+    pit_window_end_lap: int | None = None,
+) -> tuple[bool, str | None]:
     """Return (pit_request, pit_compound) from the live RaceSituation."""
     situation = getattr(observation, "situation", None)
     if situation is None or not situation.pit_window_open or situation.pit_requested:
         return False, None
 
     wear = observation.tyre_wear
-    if wear is None and observation.car_state is not None:
-        wear = observation.car_state.tyre_wear
+    car_state = getattr(observation, "car_state", None)
+    if wear is None and car_state is not None:
+        wear = car_state.tyre_wear
     wear = 0.0 if wear is None else float(wear)
+    damage = float(getattr(car_state, "damage_fraction", 0.0)) if car_state is not None else 0.0
 
     compound = getattr(situation, "tyre_compound", "medium")
     spec = DEFAULT_COMPOUND_SPECS.get(compound, DEFAULT_COMPOUND_SPECS["medium"])
@@ -140,10 +147,21 @@ def recommend_pit_action(observation, *, track_length_m: float = 400.0) -> tuple
     satisfied = bool(getattr(situation, "two_compound_satisfied", len(set(used)) >= 2))
     track_deg = float(getattr(situation, "track_degradation", 1.0))
 
-    last_window_lap = situation.lap >= max(2, situation.total_laps - 1)
-    near_cliff = wear >= spec["cliff_wear"] - 0.08
+    window_end = (
+        min(situation.total_laps - 1, pit_window_end_lap)
+        if pit_window_end_lap is not None
+        else max(2, situation.total_laps - 1)
+    )
+    # Give two laps of margin before the pit window closes so the mandatory stop is never missed.
+    late_window_lap = situation.lap >= max(2, window_end - 1)
+    near_cliff = wear >= spec["cliff_wear"] - 0.10
+    heavy_damage = damage >= 0.45 and remaining >= 2
     must_serve = not situation.mandatory_stop_served or not satisfied
-    should_pit = (must_serve and (near_cliff or last_window_lap)) or (wear >= spec["cliff_wear"] + 0.05 and remaining >= 2)
+    should_pit = (
+        (must_serve and (near_cliff or late_window_lap or heavy_damage))
+        or (wear >= spec["cliff_wear"] + 0.04 and remaining >= 2)
+        or (damage >= 0.65 and remaining >= 2)
+    )
     if not should_pit:
         return False, None
 

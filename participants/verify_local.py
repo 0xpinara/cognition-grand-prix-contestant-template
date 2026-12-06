@@ -135,8 +135,25 @@ def verify(weights_dir: Path, ticks: int = 50, max_ms: float = RACE_DEADLINE_MS)
         OpponentReading(valid=True, range_m=10.0, longitudinal_m=9.5, lateral_m=1.2),
         OpponentReading(), OpponentReading(), OpponentReading(),
     )
-    car_state = CarState(damage_fraction=0.0, tyre_wear=0.35, tyre_compound=tyre)
-    situation = RaceSituation(tyre_compound=tyre, compounds_used=(tyre,))
+    car_state = CarState(damage_fraction=0.0, tyre_wear=0.35, track_limit_strikes=0, tyre_compound=tyre)
+    situation = RaceSituation(
+        position=1,
+        lap=3,
+        total_laps=10,
+        gap_ahead_m=5.0,
+        gap_behind_m=5.0,
+        grip_fraction=0.95,
+        pit_window_open=True,
+        pit_status="open",
+        pit_requested=False,
+        mandatory_stop_served=False,
+        tyre_compound=tyre,
+        tyre_age_laps=3,
+        compounds_used=(tyre,),
+        track_degradation=1.0,
+        track_abrasion=1.0,
+        two_compound_satisfied=False,
+    )
 
     latencies_ms = []
     for tick in range(ticks):

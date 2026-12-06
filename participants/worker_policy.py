@@ -9,6 +9,7 @@ from .config import TARGET_SPEED_MPS
 from .gpu_policy import CHECKPOINT as GRAND_PRIX_CHECKPOINT, Driver as GrandPrixDriver
 from .model import make_policy
 from .pretrained_policy import CHECKPOINT as PRETRAINED_CHECKPOINT, Driver as PretrainedDriver
+from .race_controller import RaceController
 from .rookie_policy import CHECKPOINT_NAME as ROOKIE_CHECKPOINT_NAME, Driver as RookieDriver
 from .sim_adapter import Observation as ToyObservation, PracticeSim
 from .track_model import TrackPolicy, load_track_policy
@@ -19,8 +20,10 @@ class Driver:
     def __init__(self) -> None:
         self._recent_track_speeds: deque[float] = deque(maxlen=6)
         self.policy = None
+        self.controller = RaceController()
 
     def choose_starting_tyre(self, race_info: dict) -> str:
+        self.controller.configure_race(race_info)
         chooser = getattr(self.policy, "choose_starting_tyre", None)
         if callable(chooser):
             return chooser(race_info)
@@ -55,16 +58,17 @@ class Driver:
         else:
             self.policy = make_policy(toy_weights)
         self._recent_track_speeds.clear()
+        self.controller.reset()
 
     def drive(self, observation: Observation) -> Action:
         if isinstance(self.policy, (GrandPrixDriver, PretrainedDriver, RookieDriver)):
-            return self.policy.drive(observation)
+            return self.controller.refine(observation, self.policy.drive(observation))
         if isinstance(self.policy, TrackPolicy):
             steer, speed = self.policy.act(observation.frame)
             self._recent_track_speeds.append(speed)
             recent_drop = max(self._recent_track_speeds) - speed
             straight_line_bonus = 2.1 * max(0.0, speed - recent_drop - 2.8)
-            return Action(steer, min(4.0, speed + straight_line_bonus))
+            return self.controller.refine(observation, Action(steer, min(4.0, speed + straight_line_bonus)))
         camera = ToyObservation(observation.frame, observation.speed_mps)
         return Action(
             steering_rad=self.policy.act(camera) * PracticeSim.max_steer_rad,
