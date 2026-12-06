@@ -8,7 +8,12 @@ from pathlib import Path
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
-from simulation.grand_prix.policy import Action, Observation
+try:
+    from simulation.grand_prix.policy import Action, Observation
+except ModuleNotFoundError:
+    Action = Observation = object
+
+from .tyre_strategy import choose_starting_tyre as default_starting_tyre, recommend_pit_action
 
 HEIGHT, WIDTH = 64, 96
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -190,12 +195,21 @@ class Driver:
         for _ in range(3):
             self.inference.predict(frame, 0, self.weights)
 
+    def choose_starting_tyre(self, race_info: dict) -> str:
+        self._track_length_m = float(race_info.get("track_length_m", 400.0))
+        return default_starting_tyre(race_info)
+
     def drive(self, observation: Observation) -> Action:
         steer, speed = self.inference.predict(observation.frame, observation.speed_mps, self.weights)
-        return Action(
-            float(np.clip(steer, -1, 1)) * STEER_SCALE,
-            float(np.clip(speed * SPEED_SCALE, 0, self.speed_cap)),
-        )
+        steering_rad = float(np.clip(steer, -1, 1)) * STEER_SCALE
+        target_speed_mps = float(np.clip(speed * SPEED_SCALE, 0, self.speed_cap))
+        situation = getattr(observation, "situation", None)
+        if situation is not None and situation.pit_window_open:
+            track_length_m = getattr(self, "_track_length_m", 400.0)
+            pit_request, pit_compound = recommend_pit_action(observation, track_length_m=track_length_m)
+            if pit_request:
+                return Action(steering_rad, target_speed_mps, pit_request, pit_compound)
+        return Action(steering_rad, target_speed_mps)
 
 
 drive = Driver()

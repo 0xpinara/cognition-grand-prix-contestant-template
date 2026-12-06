@@ -8,6 +8,7 @@ from simulation.grand_prix.policy import Action, Observation
 from .config import TARGET_SPEED_MPS
 from .gpu_policy import CHECKPOINT as GRAND_PRIX_CHECKPOINT, Driver as GrandPrixDriver
 from .model import make_policy
+from .pretrained_policy import CHECKPOINT as PRETRAINED_CHECKPOINT, Driver as PretrainedDriver
 from .rookie_policy import CHECKPOINT_NAME as ROOKIE_CHECKPOINT_NAME, Driver as RookieDriver
 from .sim_adapter import Observation as ToyObservation, PracticeSim
 from .track_model import TrackPolicy, load_track_policy
@@ -29,10 +30,11 @@ class Driver:
         if weights_dir is None:
             raise ValueError("Supply a directory containing a starter checkpoint")
         grand_prix_weights = weights_dir / GRAND_PRIX_CHECKPOINT
+        pretrained_weights = weights_dir / PRETRAINED_CHECKPOINT
         rookie_weights = weights_dir / ROOKIE_CHECKPOINT_NAME
         track_weights = weights_dir / "track.weights.npz"
         toy_weights = weights_dir / "toy.weights.json"
-        checkpoints = (grand_prix_weights, rookie_weights, track_weights, toy_weights)
+        checkpoints = (grand_prix_weights, pretrained_weights, rookie_weights, track_weights, toy_weights)
         count = sum(path.is_file() for path in checkpoints)
         if not count:
             names = ", ".join(path.name for path in checkpoints)
@@ -41,6 +43,9 @@ class Driver:
             raise ValueError("Supply only one starter checkpoint")
         if grand_prix_weights.is_file():
             self.policy = GrandPrixDriver()
+            self.policy.load(weights_dir)
+        elif pretrained_weights.is_file():
+            self.policy = PretrainedDriver()
             self.policy.load(weights_dir)
         elif rookie_weights.is_file():
             self.policy = RookieDriver()
@@ -52,7 +57,7 @@ class Driver:
         self._recent_track_speeds.clear()
 
     def drive(self, observation: Observation) -> Action:
-        if isinstance(self.policy, (GrandPrixDriver, RookieDriver)):
+        if isinstance(self.policy, (GrandPrixDriver, PretrainedDriver, RookieDriver)):
             return self.policy.drive(observation)
         if isinstance(self.policy, TrackPolicy):
             steer, speed = self.policy.act(observation.frame)

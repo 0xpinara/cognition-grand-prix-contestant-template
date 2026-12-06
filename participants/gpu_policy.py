@@ -5,8 +5,13 @@ from pathlib import Path
 
 import numpy as np
 
-from simulation.grand_prix.policy import Action, Observation, OPPONENT_SLOTS
+try:
+    from simulation.grand_prix.policy import Action, Observation, OPPONENT_SLOTS
+except ModuleNotFoundError:
+    Action = Observation = object
+    OPPONENT_SLOTS = 4
 
+from .pretrained_policy import _limit_blas_threads
 from .tyre_strategy import choose_pit_compound, choose_starting_tyre as default_starting_tyre, recommend_pit_action
 
 CHECKPOINT = "grand-prix.weights.npz"
@@ -151,6 +156,12 @@ class Driver:
             raise ValueError(f"stage {CHECKPOINT} in the weights directory")
         self.weights = load_weights(weights_dir / CHECKPOINT)
         self.version, self.image_shape = checkpoint_layout(self.weights)
+        _limit_blas_threads()
+        dummy_frame = np.zeros(self.image_shape, dtype=np.uint8)
+        dummy_image = observation_image(dummy_frame, None, self.image_shape, self.version)
+        dummy_features = observation_context(0.0, version=self.version)
+        for _ in range(2):
+            self.predict(dummy_image, dummy_features)
 
     def predict(self, image, features):
         x = image.transpose(2, 0, 1).astype(np.float32) / 255

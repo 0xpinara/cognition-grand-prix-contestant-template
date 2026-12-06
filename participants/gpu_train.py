@@ -2,12 +2,19 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
+from time import perf_counter
 
 import numpy as np
 
-from simulation.grand_prix.gpu_challenge import CAMERA_BACKEND, CAMERA_BACKENDS, HEIGHT, WIDTH
+try:
+    from simulation.grand_prix.gpu_challenge import CAMERA_BACKEND, CAMERA_BACKENDS, HEIGHT, WIDTH
+except ModuleNotFoundError:
+    CAMERA_BACKEND = "godot"
+    CAMERA_BACKENDS = ("godot", "numpy")
+    HEIGHT, WIDTH = 240, 320
 
 from .gpu_policy import (
     CHECKPOINT, CHECKPOINT_VERSION, IMAGE_SHAPE, LEGACY_NUM_CONTEXT, NUM_CONTEXT,
@@ -145,12 +152,26 @@ def make_model(image_shape=IMAGE_SHAPE, version=CHECKPOINT_VERSION):
     return Policy()
 
 
-def fit(shards, output, *, epochs, batch_size, seed, initial=None, device="cuda"):
+def _write_checkpoint(output: Path, version: int, model) -> Path:
+    output.mkdir(parents=True, exist_ok=True)
+    target = output / CHECKPOINT
+    tmp = target.with_name(f".{target.name}.tmp")
+    save_checkpoint = np.savez_compressed if version == CHECKPOINT_VERSION else np.savez
+    with tmp.open("wb") as stream:
+        save_checkpoint(stream, version=version,
+                        **{key: value.detach().cpu().numpy() for key, value in model.state_dict().items()})
+    os.replace(tmp, target)
+    return target
+
+
+def fit(shards, output, *, epochs, batch_size, seed, initial=None, device="cuda",
+        save_every=1, overwrite=False):
     import torch
     from torch.nn import functional as F
 
     if device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA is required for training; --device cpu is for a smoke test only")
+    started = perf_counter()
     rng = np.random.default_rng(seed)
     torch.manual_seed(seed)
     weights = load_weights(initial) if initial else None
@@ -158,11 +179,14 @@ def fit(shards, output, *, epochs, batch_size, seed, initial=None, device="cuda"
     model = make_model(image_shape, version)
     if weights is not None:
         model.load_state_dict({key: torch.from_numpy(w) for key, w in weights.items()})
-    if output.exists():
+    if output.exists() and not overwrite:
         raise FileExistsError(output)
     model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4 if initial else 1e-3)
     positive_weight = torch.tensor(20.0, device=device)
+    use_amp = device == "cuda"
+    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
     selected = set(shards)
     for epoch in range(epochs):
         total = count = 0
@@ -173,24 +197,31 @@ def fit(shards, output, *, epochs, batch_size, seed, initial=None, device="cuda"
             order = rng.permutation(len(frames))
             for start in range(0, len(order), batch_size):
                 idx = order[start:start + batch_size]
-                image = torch.from_numpy(frames[idx]).to(device).permute(0, 3, 1, 2).float() / 255
-                state = torch.from_numpy(features[idx]).to(device)
-                target = torch.from_numpy(labels[idx]).to(device)
-                optimizer.zero_grad()
-                prediction = model(image, state)
-                loss = F.smooth_l1_loss(prediction[:, :2], target[:, :2])
-                loss += F.binary_cross_entropy_with_logits(prediction[:, 2], target[:, 2], pos_weight=positive_weight)
-                loss.backward()
-                optimizer.step()
-                total += float(loss.detach()) * len(idx)
+                image = torch.from_numpy(frames[idx]).to(device, non_blocking=True).permute(0, 3, 1, 2).float() / 255
+                state = torch.from_numpy(features[idx]).to(device, non_blocking=True)
+                target = torch.from_numpy(labels[idx]).to(device, non_blocking=True)
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    prediction = model(image, state)
+                    loss = F.smooth_l1_loss(prediction[:, :2], target[:, :2])
+                    loss += F.binary_cross_entropy_with_logits(prediction[:, 2], target[:, 2], pos_weight=positive_weight)
+                if scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    optimizer.step()
+                total += float(loss.detach().float()) * len(idx)
                 count += len(idx)
         if not count:
             raise ValueError("no valid training observations")
-        print(f"epoch={epoch + 1} examples={count} loss={total / count:.6f}", flush=True)
-    output.mkdir(parents=True)
-    save_checkpoint = np.savez_compressed if version == CHECKPOINT_VERSION else np.savez
-    save_checkpoint(output / CHECKPOINT, version=version,
-                    **{key: value.detach().cpu().numpy() for key, value in model.state_dict().items()})
+        print(f"epoch={epoch + 1} examples={count} loss={total / count:.6f} elapsed_s={perf_counter() - started:.1f}",
+              flush=True)
+        if save_every and ((epoch + 1) % save_every == 0):
+            saved = _write_checkpoint(output, version, model)
+            print(f"saved={saved}", flush=True)
+    _write_checkpoint(output, version, model)
 
 
 def training_shards(path):
@@ -227,6 +258,8 @@ def main():
     train.add_argument("--epochs", type=int, default=30)
     train.add_argument("--batch-size", type=int, default=32)
     train.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    train.add_argument("--save-every", type=int, default=1, help="save checkpoint every N epochs")
+    train.add_argument("--overwrite", action="store_true", help="allow writing into an existing output directory")
     args = parser.parse_args()
     if args.command == "generate":
         if args.seed < 0 or min(args.shards_per_track, args.samples_per_shard) < 1:
@@ -238,7 +271,8 @@ def main():
         if not shards or args.seed < 0 or min(args.epochs, args.batch_size) < 1:
             parser.error("provide data, positive epoch/batch counts and a nonnegative seed")
         fit(shards, args.output, epochs=args.epochs, batch_size=args.batch_size,
-            seed=args.seed, initial=args.init, device=args.device)
+            seed=args.seed, initial=args.init, device=args.device,
+            save_every=args.save_every, overwrite=args.overwrite)
 
 
 if __name__ == "__main__":

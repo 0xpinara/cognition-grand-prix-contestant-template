@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 from time import perf_counter
 
@@ -17,6 +18,10 @@ from .pretrained_policy import (
 
 TRACKS = ("Spielberg", "Spa", "Silverstone", "Zandvoort")
 SEGMENTS = ("map_reference", "recovery")
+ALL_SEGMENTS = (
+    "vision_lap", "demo_vision_lap", "map_reference", "recovery",
+    "race_traffic_tyrewear", "race_grid", "race_godot", "crash_recovery", "corner", "race_overtake",
+)
 
 
 class DrivingNet(nn.Module):
@@ -79,6 +84,13 @@ def load_data(root, tracks, segments, limit_per_shard, rng):
     return tuple(torch.from_numpy(np.concatenate(values)) for values in (frames, speeds, actions)), names
 
 
+def _save_torch_atomic(state_dict, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    torch.save(state_dict, tmp)
+    os.replace(tmp, path)
+
+
 def fit(args):
     started = perf_counter()
     device = torch.device(args.device)
@@ -91,7 +103,21 @@ def fit(args):
     )
     model = DrivingNet(pretrained=True).to(device)
     hardware = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
+    use_amp = device.type == "cuda"
+    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
     print(json.dumps({"device": hardware, "samples": len(frames), "shards": names}), flush=True)
+
+    def save_checkpoint(tag: str) -> None:
+        state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        _save_torch_atomic(state, args.output)
+        if args.export_dir is not None:
+            export_weights(model, args.export_dir, args.speed_cap)
+            print(json.dumps({"saved": tag, "exported": str(args.export_dir / CHECKPOINT)}), flush=True)
+        else:
+            print(json.dumps({"saved": tag, "checkpoint": str(args.output)}), flush=True)
+
+    global_epoch = 0
     for stage, epochs in enumerate((args.warmup_epochs, args.finetune_epochs), start=1):
         model.requires_grad_(False).eval()
         model.head.requires_grad_(True).train()
@@ -101,22 +127,36 @@ def fit(args):
             groups.append({"params": model.layer2.parameters(), "lr": 5e-5})
         optimizer = torch.optim.AdamW(groups)
         for epoch in range(epochs):
+            model.eval()
+            model.head.train()
             total = torch.zeros((), device=device)
             for indices in torch.randperm(len(frames)).split(args.batch_size):
-                image, speed, target = (value[indices].to(device) for value in (frames, speeds, targets))
+                image = frames[indices].to(device, non_blocking=True)
+                speed = speeds[indices].to(device, non_blocking=True)
+                target = targets[indices].to(device, non_blocking=True)
                 flip = torch.rand(len(image), device=device) < 0.5
                 image = torch.where(flip[:, None, None, None], image.flip(2), image)
                 target[:, 0] *= torch.where(flip, -1, 1)
-                prediction = model(image, speed)
-                loss = nn.functional.smooth_l1_loss(prediction, target, beta=0.1)
                 optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                optimizer.step()
-                total += loss.detach() * len(indices)
-            print(json.dumps({"stage": stage, "epoch": epoch + 1, "loss": float(total) / len(frames)}),
-                  flush=True)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(model.cpu().state_dict(), args.output)
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    prediction = model(image, speed)
+                    loss = nn.functional.smooth_l1_loss(prediction, target, beta=0.1)
+                if scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    optimizer.step()
+                total += loss.detach().float() * len(indices)
+            global_epoch += 1
+            print(json.dumps({
+                "stage": stage, "epoch": epoch + 1, "loss": float(total) / len(frames),
+                "elapsed_s": round(perf_counter() - started, 1),
+            }), flush=True)
+            if args.save_every and (global_epoch % args.save_every == 0):
+                save_checkpoint(f"stage{stage}-epoch{epoch + 1}")
+    save_checkpoint("final")
     print(json.dumps({"checkpoint": str(args.output), "training_seconds": round(perf_counter() - started, 2)}))
 
 
@@ -127,9 +167,9 @@ def export_weights(model, output, speed_cap):
 
     def fold(name, conv, bn):
         fused = nn.utils.fusion.fuse_conv_bn_eval(conv, bn)
-        kernel = fused.weight.detach().permute(2, 3, 1, 0)
+        kernel = fused.weight.detach().cpu().permute(2, 3, 1, 0)
         arrays[f"{name}.weight"] = kernel.reshape(-1, conv.out_channels).contiguous().numpy()
-        arrays[f"{name}.bias"] = fused.bias.detach().numpy()
+        arrays[f"{name}.bias"] = fused.bias.detach().cpu().numpy()
 
     model.eval()
     fold("conv1", model.conv1, model.bn1)
@@ -141,10 +181,14 @@ def export_weights(model, output, speed_cap):
             fold(f"{name}.downsample.0", *block.downsample)
     for i in (0, 2):
         layer = model.head[i]
-        arrays[f"head.{i}.weight"] = layer.weight.detach().T.contiguous().numpy()
-        arrays[f"head.{i}.bias"] = layer.bias.detach().numpy()
+        arrays[f"head.{i}.weight"] = layer.weight.detach().cpu().T.contiguous().numpy()
+        arrays[f"head.{i}.bias"] = layer.bias.detach().cpu().numpy()
     output.mkdir(parents=True, exist_ok=True)
-    np.savez(output / CHECKPOINT, **arrays)
+    target = output / CHECKPOINT
+    tmp = target.with_name(f".{target.name}.tmp")
+    with tmp.open("wb") as stream:
+        np.savez(stream, **arrays)
+    os.replace(tmp, target)
 
 
 def main():
@@ -154,12 +198,15 @@ def main():
     train.add_argument("--dataset", required=True, type=Path)
     train.add_argument("--output", required=True, type=Path, help="intermediate PyTorch checkpoint")
     train.add_argument("--track", choices=TRACKS, action="append")
-    train.add_argument("--segment", choices=("vision_lap", "demo_vision_lap", *SEGMENTS), action="append")
+    train.add_argument("--segment", choices=ALL_SEGMENTS, action="append")
     train.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     train.add_argument("--warmup-epochs", type=int, default=5)
     train.add_argument("--finetune-epochs", type=int, default=20)
     train.add_argument("--batch-size", type=int, default=128)
     train.add_argument("--limit-per-shard", type=int, default=0, help="subsample for a smoke run")
+    train.add_argument("--export-dir", type=Path, help="if set, atomically export pretrained.weights.npz every --save-every epochs")
+    train.add_argument("--speed-cap", type=float, default=3.2, help="target speed ceiling in m/s for --export-dir")
+    train.add_argument("--save-every", type=int, default=1, help="save checkpoint every N epochs (0 disables intermediate saves)")
     train.add_argument("--seed", type=int, default=100)
     export = commands.add_parser("export")
     export.add_argument("--checkpoint", required=True, type=Path)
